@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Texas Instruments
+# SPDX-License-Identifier: Apache-2.0
+
+description: TI SOC MCPWM based PWM controller
+
+include: [pwm-controller.yaml, base.yaml, pinctrl-device.yaml]
+
+compatible: "ti,am13e2-mcpwm"
+
+properties:
+  reg:
+    required: true
+
+  clocks:
+    required: true
+
+  symmetric:
+    type: boolean
+    description: Generate a symmetric PWM by using up-down count mode
+
+  ti,tbclk:
+    type: phandle-array
+    required: true
+    specifier-space: tbclk
+    description: |
+      Global MCPWM TBCLKSYNC gate in SYSCTL.PERCLKCR.
+      Format: <&sysctl offset bit>.
+      The same bit is shared by every MCPWM instance; the driver must
+      refcount enable/disable so clearing it does not stop other users.
+
+  ti,pwren:
+    type: phandle-array
+    required: true
+    specifier-space: pwren
+    description: |
+      Power-enable this peripheral via SYSCTL.PWREN_*.
+      Format: <&sysctl offset bit>.
+
+  ti,deadband-mode:
+    type: string
+    description: |
+      Enable the instance-wide dead-band submodule and select classical
+      polarity (TRM DBCTL.POLSEL). Omit this property to leave dead-band
+      bypassed (OUT_MODE = 00); pins then follow the action-qualifier
+      outputs directly.
+
+      One DBCTL/DBRED/DBFED block is shared by all three A/B pairs on
+      this MCPWM instance. Classical modes use PWMA as the source for
+      both rising- and falling-edge delays (IN_MODE = 00); drive duty on
+      the A channel and take the complementary/delayed B from the pin.
+
+      Enum order matches POLSEL encoding:
+        "ah"  — active high (neither inverted)
+        "alc" — active low complementary (A inverted)
+        "ahc" — active high complementary (B inverted)
+        "al"  — active low (both inverted)
+    enum:
+      - "ah"
+      - "alc"
+      - "ahc"
+      - "al"
+
+  ti,deadband-red:
+    type: int
+    description: |
+      Rising-edge delay in TBCLK ticks (DBRED, 14-bit, 0..16383).
+      Used when ti,deadband-mode is set; defaults to 0 if omitted.
+
+  ti,deadband-fed:
+    type: int
+    description: |
+      Falling-edge delay in TBCLK ticks (DBFED, 14-bit, 0..16383).
+      Used when ti,deadband-mode is set; defaults to 0 if omitted.
+
+  ti,clkdiv:
+    type: int
+    min: 0
+    max: 15
+    description: |
+      Fixed TBCLK divider exponent: TBCLK = PWMCLK / 2^ti,clkdiv.
+      Omit to let the driver auto-select the smallest divider that fits
+      the period in TBPRD (counts then round down).
+
+      When set, the divider is fixed. Period and pulse round down to whole
+      TBCLK ticks. Periods that do not fit TBPRD at this divider return -EINVAL.
+
+      Mixed prescalers across MCPWM instances are not synchronized. TBCLKSYNC
+      starts all enabled instances together, but their tick grids differ when
+      the dividers differ, so phase values in TBCLK ticks no longer line up.
+      The driver does not enforce matching values across instances.
+
+  "#pwm-cells":
+    const: 3
+
+pwm-cells:
+  - channel
+  - period
+  - flags
