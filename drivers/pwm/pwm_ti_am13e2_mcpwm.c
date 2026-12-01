@@ -145,6 +145,9 @@ struct ti_mcpwm_cfg {
 	uint8_t db_polsel;
 	uint16_t db_red;
 	uint16_t db_fed;
+	/* ti,clkdiv present: use this fixed TBCLK divider instead of auto-selecting one */
+	bool clkdiv_fixed;
+	uint8_t clkdiv;
 };
 
 struct ti_mcpwm_data {
@@ -314,14 +317,74 @@ static void ti_mcpwm_aq_force(struct ti_mcpwm_pair_regs *pair, bool is_b, uint32
 	pair->AQSFRC = aqsfrc;
 }
 
-static int ti_mcpwm_configure_tbctl(const struct device *dev, uint32_t period_cycles)
-{
-	struct ti_mcpwm_regs *regs = DEV_REGS(dev);
-	struct ti_mcpwm_data *data = DEV_DATA(dev);
-	uint32_t tbctl;
+/* Timing resolved for one request. Computed fully before any register is written. */
+struct ti_mcpwm_timing {
+	uint8_t clkdiv;
 	uint32_t prescale_div;
+	uint32_t tb_period;
+	uint32_t tb_pulse;
+};
 
-	tbctl = regs->TBCTL;
+/*
+ * Resolve TBCLK divider and TBPRD/CMP counts. Pure function: no register writes,
+ * so a rejected request leaves the hardware exactly as it was.
+ *
+ * Fixed ti,clkdiv: divider is the DT value. Period and pulse round down to whole
+ * TBCLK ticks (quantum 2^clkdiv, times 2 when symmetric), so the programmed period
+ * can be up to one quantum shorter than requested. A period that does not fit
+ * TBPRD at this divider returns -EINVAL.
+ * Auto: smallest divider such that the period fits TBPRD; counts round down.
+ */
+static int ti_mcpwm_compute_timing(const struct ti_mcpwm_cfg *cfg, bool symmetric,
+				   uint32_t period_cycles, uint32_t pulse_cycles,
+				   struct ti_mcpwm_timing *t)
+{
+	uint32_t sym_div = symmetric ? 2U : 1U;
+	uint32_t quantum;
+
+	if (cfg->clkdiv_fixed) {
+		quantum = BIT(cfg->clkdiv) * sym_div;
+
+		if ((period_cycles / quantum) > TI_MCPWM_PERIOD_CYCLES_MAX) {
+			LOG_ERR("period %u does not fit TBPRD with fixed clkdiv %u",
+				period_cycles, cfg->clkdiv);
+			return -EINVAL;
+		}
+
+		t->clkdiv = cfg->clkdiv;
+	} else {
+		uint8_t clkdiv;
+
+		for (clkdiv = 0; clkdiv <= TI_MCPWM_TBCTL_CLKDIV_MAX; clkdiv++) {
+			if (period_cycles <= (uint32_t)TI_MCPWM_PERIOD_CYCLES_MAX * BIT(clkdiv)) {
+				break;
+			}
+		}
+
+		if (clkdiv > TI_MCPWM_TBCTL_CLKDIV_MAX) {
+			LOG_ERR("period %u does not fit TBPRD for any clkdiv", period_cycles);
+			return -EINVAL;
+		}
+
+		t->clkdiv = clkdiv;
+	}
+
+	t->prescale_div = BIT(t->clkdiv);
+	t->tb_period = period_cycles / (t->prescale_div * sym_div);
+	t->tb_pulse = pulse_cycles / (t->prescale_div * sym_div);
+
+	if (t->tb_period == 0U) {
+		LOG_ERR("period %u is too short for TBCLK", period_cycles);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/* Write TBCTL only; called after ti_mcpwm_compute_timing() has accepted the request */
+static void ti_mcpwm_write_tbctl(struct ti_mcpwm_regs *regs, bool symmetric, uint8_t clkdiv)
+{
+	uint32_t tbctl = regs->TBCTL;
 
 	/* shadow load TBPRDS → TBPRD on CTR = 0 */
 	tbctl &= ~TI_MCPWM_TBCTL_PRDLD;
@@ -331,25 +394,16 @@ static int ti_mcpwm_configure_tbctl(const struct device *dev, uint32_t period_cy
 	tbctl |= FIELD_PREP(TI_MCPWM_TBCTL_FREE_SOFT, TI_MCPWM_TBCTL_FREE_SOFT_RUN);
 
 	tbctl &= ~TI_MCPWM_TBCTL_CTRMODE;
-	if (data->symmetric) {
+	if (symmetric) {
 		tbctl |= FIELD_PREP(TI_MCPWM_TBCTL_CTRMODE, TI_MCPWM_TBCTL_CTRMODE_UP_DOWN);
 	} else {
 		tbctl |= FIELD_PREP(TI_MCPWM_TBCTL_CTRMODE, TI_MCPWM_TBCTL_CTRMODE_UP);
 	}
 
-	for (uint32_t clkdiv = 0; clkdiv <= TI_MCPWM_TBCTL_CLKDIV_MAX; clkdiv++) {
-		prescale_div = BIT(clkdiv);
+	tbctl &= ~TI_MCPWM_TBCTL_CLKDIV;
+	tbctl |= FIELD_PREP(TI_MCPWM_TBCTL_CLKDIV, clkdiv);
 
-		if (period_cycles <= (uint32_t)TI_MCPWM_PERIOD_CYCLES_MAX * prescale_div) {
-			tbctl &= ~TI_MCPWM_TBCTL_CLKDIV;
-			tbctl |= FIELD_PREP(TI_MCPWM_TBCTL_CLKDIV, clkdiv);
-			regs->TBCTL = tbctl;
-			data->prescale_div = prescale_div;
-			return 0;
-		}
-	}
-
-	return -EINVAL;
+	regs->TBCTL = tbctl;
 }
 
 static void ti_mcpwm_configure_aq(struct ti_mcpwm_pair_regs *pair, bool is_b, bool symmetric,
@@ -402,21 +456,18 @@ static int ti_mcpwm_enable_channel(const struct device *dev, uint32_t channel)
 	bool is_b = (channel % 2U) != 0U;
 	int err;
 
-	ti_mcpwm_aq_force(pair, is_b, TI_MCPWM_AQSFRC_DISABLED);
+	/* Start the clock first; release the output from force only after it is running */
+	if (!data->tbclk_held) {
+		err = ti_mcpwm_tbclk_acquire(DEV_CFG(dev));
+		if (err != 0) {
+			return err;
+		}
+		data->tbclk_held = true;
+	}
 
+	ti_mcpwm_aq_force(pair, is_b, TI_MCPWM_AQSFRC_DISABLED);
 	data->active_mask |= BIT(channel);
 
-	if (data->tbclk_held) {
-		return 0;
-	}
-
-	err = ti_mcpwm_tbclk_acquire(DEV_CFG(dev));
-	if (err != 0) {
-		data->active_mask &= ~BIT(channel);
-		return err;
-	}
-
-	data->tbclk_held = true;
 	return 0;
 }
 
@@ -448,11 +499,11 @@ static int ti_mcpwm_disable_channel(const struct device *dev, uint32_t channel)
 static int ti_mcpwm_set_cycles(const struct device *dev, uint32_t channel, uint32_t period_cycles,
 			       uint32_t pulse_cycles, pwm_flags_t flags)
 {
+	const struct ti_mcpwm_cfg *cfg = DEV_CFG(dev);
 	struct ti_mcpwm_regs *regs = DEV_REGS(dev);
 	struct ti_mcpwm_data *data = DEV_DATA(dev);
 	struct ti_mcpwm_pair_regs *pair;
-	uint32_t tb_period;
-	uint32_t tb_pulse;
+	struct ti_mcpwm_timing timing;
 	bool is_b;
 	int err;
 
@@ -482,36 +533,30 @@ static int ti_mcpwm_set_cycles(const struct device *dev, uint32_t channel, uint3
 		pulse_cycles = period_cycles;
 	}
 
-	pair = ti_mcpwm_pair(regs, channel / 2U);
-	is_b = (channel % 2U) != 0U;
-
-	/* Program TB/CMP/AQ while TBCLK may still be gated (SDK order) */
-	ti_mcpwm_configure_aq(pair, is_b, data->symmetric, flags & PWM_POLARITY_MASK);
-
-	err = ti_mcpwm_configure_tbctl(dev, period_cycles);
+	/* Validate and resolve all timing first: a rejected request writes no registers */
+	err = ti_mcpwm_compute_timing(cfg, data->symmetric, period_cycles, pulse_cycles, &timing);
 	if (err != 0) {
-		LOG_ERR("failed to configure clock prescaler");
 		return err;
 	}
 
-	tb_period = period_cycles / data->prescale_div;
-	tb_pulse = pulse_cycles / data->prescale_div;
+	pair = ti_mcpwm_pair(regs, channel / 2U);
+	is_b = (channel % 2U) != 0U;
 
-	if (data->symmetric) {
-		tb_period /= 2U;
-		tb_pulse /= 2U;
-	}
+	/* Program AQ, TB, CMP while TBCLK may still be gated (SDK order) */
+	ti_mcpwm_configure_aq(pair, is_b, data->symmetric, flags & PWM_POLARITY_MASK);
+	ti_mcpwm_write_tbctl(regs, data->symmetric, timing.clkdiv);
+	data->prescale_div = timing.prescale_div;
 
 	/* active + shadow so the first cycle is correct and later loads stay in sync */
-	regs->TBPRD = tb_period;
-	regs->TBPRDS = tb_period;
+	regs->TBPRD = timing.tb_period;
+	regs->TBPRDS = timing.tb_period;
 
 	if (is_b) {
-		pair->CMPB = tb_pulse;
-		pair->CMPBS = tb_pulse;
+		pair->CMPB = timing.tb_pulse;
+		pair->CMPBS = timing.tb_pulse;
 	} else {
-		pair->CMPA = tb_pulse;
-		pair->CMPAS = tb_pulse;
+		pair->CMPA = timing.tb_pulse;
+		pair->CMPAS = timing.tb_pulse;
 	}
 
 	err = ti_mcpwm_enable_channel(dev, channel);
@@ -612,6 +657,8 @@ static DEVICE_API(pwm, ti_mcpwm_api) = {
 					 (DT_INST_ENUM_IDX(n, ti_deadband_mode)), (0)),            \
 		.db_red = DT_INST_PROP_OR(n, ti_deadband_red, 0),                                  \
 		.db_fed = DT_INST_PROP_OR(n, ti_deadband_fed, 0),                                  \
+		.clkdiv_fixed = DT_INST_NODE_HAS_PROP(n, ti_clkdiv),                               \
+		.clkdiv = DT_INST_PROP_OR(n, ti_clkdiv, 0),                                        \
 	};                                                                                         \
                                                                                                    \
 	static struct ti_mcpwm_data ti_mcpwm_data_##n = {                                          \

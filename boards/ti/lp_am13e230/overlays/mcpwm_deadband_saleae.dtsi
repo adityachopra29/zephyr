@@ -6,7 +6,7 @@
  *   ch0 J4.40 PB3 = MCPWM4_1A
  *   ch1 J4.39 PA7 = MCPWM4_1B
  *
- * RED/FED = 1000 TBCLK (5 µs at 200 MHz TBCLK, matches SDK mcpwm_deadband).
+ * RED/FED = 1000 TBCLK ticks. The width in time depends on the TBCLK divider:
  * Included by mcpwm_deadband_{ah,alc,ahc,al}.overlay — pick one mode per build.
  */
 

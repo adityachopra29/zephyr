@@ -72,6 +72,23 @@ properties:
       Falling-edge delay in TBCLK ticks (DBFED, 14-bit, 0..16383).
       Used when ti,deadband-mode is set; defaults to 0 if omitted.
 
+  ti,clkdiv:
+    type: int
+    min: 0
+    max: 15
+    description: |
+      Fixed TBCLK divider exponent: TBCLK = PWMCLK / 2^ti,clkdiv.
+      Omit to let the driver auto-select the smallest divider that fits
+      the period in TBPRD (counts then round down).
+
+      When set, the divider is fixed. Period and pulse round down to whole
+      TBCLK ticks. Periods that do not fit TBPRD at this divider return -EINVAL.
+
+      Mixed prescalers across MCPWM instances are not synchronized. TBCLKSYNC
+      starts all enabled instances together, but their tick grids differ when
+      the dividers differ, so phase values in TBCLK ticks no longer line up.
+      The driver does not enforce matching values across instances.
+
   "#pwm-cells":
     const: 3
 
