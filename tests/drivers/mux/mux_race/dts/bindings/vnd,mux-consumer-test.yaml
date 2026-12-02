@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Texas Instruments Incorporated
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Consumer fixture for the mux_race test. Carries mux-controls pointing at
+  the AM13E2 Output XBAR.
+
+compatible: "vnd,mux-consumer-test"
+
+include: [base.yaml, mux-consumer.yaml]

@@ -1,0 +1,28 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Texas Instruments Incorporated
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Two consumers on AM13E2 Output XBAR output 0 (OUTPUTXBAR1), group G0.
+ * Bit 0 and bit 17 live in the same G0SEL register, so their
+ * read-modify-write sequences can race.
+ */
+
+#include <zephyr/dt-bindings/mux/ti_am13e2_xbar_out.h>
+
+&xbar2 {
+	status = "okay";
+};
+
+/ {
+	race_a: race-consumer-a {
+		compatible = "vnd,mux-consumer-test";
+		mux-controls = <&xbar2 AM13E2_XBAR_OUT_CTRL(0, AM13E2_XBAR_OUT_GROUP_G0, 0)>;
+		status = "okay";
+	};
+
+	race_b: race-consumer-b {
+		compatible = "vnd,mux-consumer-test";
+		mux-controls = <&xbar2 AM13E2_XBAR_OUT_CTRL(0, AM13E2_XBAR_OUT_GROUP_G0, 17)>;
+		status = "okay";
+	};
+};

@@ -11,6 +11,7 @@
 #include <zephyr/drivers/mux.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/device_mmio.h>
+#include <zephyr/spinlock.h>
 #include <zephyr/sys/util.h>
 
 #include <zephyr/dt-bindings/mux/ti_am13e2_xbar_in.h>
@@ -54,11 +55,13 @@ struct am13e2_xbar_config {
 
 struct am13e2_xbar_data {
 	DEVICE_MMIO_RAM;
+	struct k_spinlock lock;
 };
 
 static int am13e2_xbar_set(const struct device *dev, const struct mux_control *control,
 			   uint32_t state)
 {
+	struct am13e2_xbar_data *data = dev->data;
 	uint32_t base = DEVICE_MMIO_GET(dev);
 	uint32_t channel = control->cells[0];
 	uint32_t pin = AM13E2_XBAR_IN_STATE_PIN(state);
@@ -83,13 +86,16 @@ static int am13e2_xbar_set(const struct device *dev, const struct mux_control *c
 	sys_write32(pin, addr);
 
 	raw_addr = base + AM13E2_XBAR_IN_RAW_PORT_OFFSET(port);
-	raw_val = sys_read32(raw_addr);
-	if (raw != 0U) {
-		raw_val |= BIT(bit);
-	} else {
-		raw_val &= ~BIT(bit);
+
+	K_SPINLOCK(&data->lock) {
+		raw_val = sys_read32(raw_addr);
+		if (raw != 0U) {
+			raw_val |= BIT(bit);
+		} else {
+			raw_val &= ~BIT(bit);
+		}
+		sys_write32(raw_val, raw_addr);
 	}
-	sys_write32(raw_val, raw_addr);
 
 	LOG_DBG("xbar routed: channel=%u <- pin=%u raw=%u", channel, pin, raw);
 

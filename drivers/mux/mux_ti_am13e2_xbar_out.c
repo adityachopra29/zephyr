@@ -11,6 +11,7 @@
 #include <zephyr/drivers/mux.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/device_mmio.h>
+#include <zephyr/spinlock.h>
 #include <zephyr/sys/util.h>
 
 #include <zephyr/dt-bindings/mux/ti_am13e2_xbar_out.h>
@@ -47,11 +48,13 @@ struct am13e2_xbar_config {
 
 struct am13e2_xbar_data {
 	DEVICE_MMIO_RAM;
+	struct k_spinlock lock;
 };
 
 static int am13e2_xbar_set(const struct device *dev, const struct mux_control *control,
 			   uint32_t state)
 {
+	struct am13e2_xbar_data *data = dev->data;
 	uint32_t base = DEVICE_MMIO_GET(dev);
 	uint32_t ctrl = control->cells[0];
 	uint32_t idx = AM13E2_XBAR_OUT_CTRL_IDX(ctrl);
@@ -71,15 +74,18 @@ static int am13e2_xbar_set(const struct device *dev, const struct mux_control *c
 	}
 
 	addr = AM13E2_OUTPUT_XBAR_GSEL_ADDR(base, idx, group);
-	reg_val = sys_read32(addr);
 
-	if (state == 1U) {
-		reg_val |= BIT(bit);
-	} else {
-		reg_val &= ~BIT(bit);
+	K_SPINLOCK(&data->lock) {
+		reg_val = sys_read32(addr);
+
+		if (state == 1U) {
+			reg_val |= BIT(bit);
+		} else {
+			reg_val &= ~BIT(bit);
+		}
+
+		sys_write32(reg_val, addr);
 	}
-
-	sys_write32(reg_val, addr);
 
 	LOG_DBG("output xbar %u group %u bit %u -> %u", idx, group, bit, state);
 
@@ -109,6 +115,7 @@ static int am13e2_xbar_get_state(const struct device *dev, const struct mux_cont
 
 static int am13e2_xbar_disconnect(const struct device *dev, const struct mux_control *control)
 {
+	struct am13e2_xbar_data *data = dev->data;
 	uint32_t base = DEVICE_MMIO_GET(dev);
 	uint32_t ctrl = control->cells[0];
 	uint32_t idx = AM13E2_XBAR_OUT_CTRL_IDX(ctrl);
@@ -118,8 +125,10 @@ static int am13e2_xbar_disconnect(const struct device *dev, const struct mux_con
 		return -EINVAL;
 	}
 
-	sys_write32(0U, AM13E2_OUTPUT_XBAR_GSEL_ADDR(base, idx, AM13E2_XBAR_OUT_GROUP_G0));
-	sys_write32(0U, AM13E2_OUTPUT_XBAR_GSEL_ADDR(base, idx, AM13E2_XBAR_OUT_GROUP_G1));
+	K_SPINLOCK(&data->lock) {
+		sys_write32(0U, AM13E2_OUTPUT_XBAR_GSEL_ADDR(base, idx, AM13E2_XBAR_OUT_GROUP_G0));
+		sys_write32(0U, AM13E2_OUTPUT_XBAR_GSEL_ADDR(base, idx, AM13E2_XBAR_OUT_GROUP_G1));
+	}
 
 	LOG_DBG("output xbar %u disconnected (all sources cleared)", idx);
 
