@@ -89,6 +89,60 @@ properties:
       the dividers differ, so phase values in TBCLK ticks no longer line up.
       The driver does not enforce matching values across instances.
 
+  ti,tz-ost-mask:
+    type: int
+    description: |
+      Bitmask of TZ1-TZ8 inputs enabled as one-shot (OST) trip sources
+      (TZSEL.OST1-8). Bit0 = TZ1 … bit7 = TZ8. Omit (or 0) for no OST
+      sources. Trip routing onto TZn is via PWMXBAR, not this property.
+
+  ti,tz-cbc-mask:
+    type: int
+    description: |
+      Bitmask of TZ1-TZ8 inputs enabled as cycle-by-cycle (CBC) trip
+      sources (TZSEL.CBC1-8). Bit0 = TZ1 … bit7 = TZ8. Omit (or 0) for
+      no CBC sources.
+
+  ti,tz-action-a:
+    type: string
+    description: |
+      Trip action for all A outputs on this instance (TZCTL.TZA). Required
+      when ti,tz-ost-mask or ti,tz-cbc-mask is non-zero.
+        "high-z"  — force high-impedance
+        "high"    — force high
+        "low"     — force low
+        "disable" — no change (ignore trip for A)
+    enum:
+      - "high-z"
+      - "high"
+      - "low"
+      - "disable"
+
+  ti,tz-action-b:
+    type: string
+    description: |
+      Trip action for all B outputs on this instance (TZCTL.TZB). Same
+      enum as ti,tz-action-a. Required when a TZ mask is non-zero.
+    enum:
+      - "high-z"
+      - "high"
+      - "low"
+      - "disable"
+
+  ti,tz-cbc-clear:
+    type: string
+    description: |
+      When CBC trips auto-clear (TZCTL.CBCPULSE). Defaults to "none".
+        "none"         — no automatic CBC latch clear
+        "zero"         — clear when TBCTR = 0
+        "period"       — clear when TBCTR = TBPRD
+        "zero-period"  — clear on zero or period
+    enum:
+      - "none"
+      - "zero"
+      - "period"
+      - "zero-period"
+
   "#pwm-cells":
     const: 3
 

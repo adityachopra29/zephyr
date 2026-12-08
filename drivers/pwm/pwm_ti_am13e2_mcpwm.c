@@ -7,6 +7,7 @@
 #include <zephyr/drivers/clock_control/mspm0_clock_control.h>
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/drivers/pwm.h>
+#include <zephyr/drivers/pwm/pwm_ti_am13e2_mcpwm.h>
 #include <zephyr/drivers/syscon.h>
 #include <zephyr/dt-bindings/misc/ti_mspm_sysctl.h>
 #include <zephyr/logging/log.h>
@@ -52,9 +53,19 @@ struct ti_mcpwm_regs {
 	volatile uint32_t CMPCTL; /**< Counter-Compare Control, offset: 0x30 */
 	uint8_t RESERVED_2[0x1C]; /**< Reserved, offset: 0x34 - 0x4C */
 	volatile uint32_t AQCTL;  /**< Action Qualifier Control, offset: 0x50 */
-	uint8_t RESERVED_3[0x6C]; /**< Reserved, offset: 0x54 - 0xBF */
+	uint8_t RESERVED_3[0x3C]; /**< Reserved, offset: 0x54 - 0x8F */
+	volatile uint32_t INTEN;  /**< Interrupt Enable, offset: 0x90 */
+	volatile uint32_t INTFLAG; /**< Interrupt Flag, offset: 0x94 */
+	volatile uint32_t INTCLR; /**< Interrupt Clear, offset: 0x98 */
+	volatile uint32_t INTFRC; /**< Interrupt Force, offset: 0x9C */
+	volatile uint32_t TZSEL;  /**< Trip Zone Select, offset: 0xA0 */
+	uint8_t RESERVED_4[0x08]; /**< Reserved, offset: 0xA4 - 0xAB */
+	volatile uint32_t TZCTL;  /**< Trip Zone Control, offset: 0xAC */
+	volatile uint32_t TZCBCOSTFLAG; /**< TZ CBC/OST Flags, offset: 0xB0 */
+	volatile uint32_t TZCBCOSTCLR;  /**< TZ CBC/OST Flag Clear, offset: 0xB4 */
+	uint8_t RESERVED_5[0x08]; /**< Reserved, offset: 0xB8 - 0xBF */
 	volatile uint32_t DBCTL;  /**< Dead-Band Control, offset: 0xC0 */
-	uint8_t RESERVED_4[0x0C]; /**< Reserved, offset: 0xC4 - 0xCF */
+	uint8_t RESERVED_6[0x0C]; /**< Reserved, offset: 0xC4 - 0xCF */
 	volatile uint32_t DBFED;  /**< Dead-Band Falling-Edge Delay, offset: 0xD0 */
 	volatile uint32_t DBRED;  /**< Dead-Band Rising-Edge Delay, offset: 0xD4 */
 	volatile uint32_t DBFEDS; /**< DBFED Shadow, offset: 0xD8 */
@@ -126,6 +137,29 @@ struct ti_mcpwm_regs {
 #define TI_MCPWM_DB_DELAY_MASK GENMASK(13, 0)
 #define TI_MCPWM_DB_DELAY_MAX  (BIT(14) - 1U)
 
+/* TZSEL — CBC in [7:0], OST in [23:16] (bit0/16 = TZ1) */
+#define TI_MCPWM_TZSEL_CBC_SHIFT 0
+#define TI_MCPWM_TZSEL_OST_SHIFT 16
+#define TI_MCPWM_TZ_INPUT_MASK   GENMASK(7, 0)
+
+/* TZCTL */
+#define TI_MCPWM_TZCTL_TZA      GENMASK(1, 0)
+#define TI_MCPWM_TZCTL_TZB      GENMASK(3, 2)
+#define TI_MCPWM_TZCTL_CBCPULSE GENMASK(5, 4)
+
+#define TI_MCPWM_TZ_ACTION_HIGH_Z  0
+#define TI_MCPWM_TZ_ACTION_HIGH    1
+#define TI_MCPWM_TZ_ACTION_LOW     2
+#define TI_MCPWM_TZ_ACTION_DISABLE 3
+
+#define TI_MCPWM_TZ_CBC_CLR_NONE        0
+#define TI_MCPWM_TZ_CBC_CLR_ZERO        1
+#define TI_MCPWM_TZ_CBC_CLR_PERIOD      2
+#define TI_MCPWM_TZ_CBC_CLR_ZERO_PERIOD 3
+
+#define TI_MCPWM_INTCLR_CBC BIT(1)
+#define TI_MCPWM_INTCLR_OST BIT(2)
+
 #define DEV_CFG(dev)  ((const struct ti_mcpwm_cfg *)(dev)->config)
 #define DEV_DATA(dev) ((struct ti_mcpwm_data *)(dev)->data)
 #define DEV_REGS(dev) ((struct ti_mcpwm_regs *)DEVICE_MMIO_GET(dev))
@@ -148,6 +182,11 @@ struct ti_mcpwm_cfg {
 	/* ti,clkdiv present: use this fixed TBCLK divider instead of auto-selecting one */
 	bool clkdiv_fixed;
 	uint8_t clkdiv;
+	uint8_t tz_ost_mask;
+	uint8_t tz_cbc_mask;
+	uint8_t tz_action_a;
+	uint8_t tz_action_b;
+	uint8_t tz_cbc_clear;
 };
 
 struct ti_mcpwm_data {
@@ -200,6 +239,41 @@ static int ti_mcpwm_db_apply(struct ti_mcpwm_regs *regs, const struct ti_mcpwm_c
 	/* DEDB_MODE left clear — normal dual-path dead-band */
 
 	regs->DBCTL = dbctl;
+	return 0;
+}
+
+/*
+ * Program instance-wide trip-zone from DT. Omit masks → TZSEL=0 (bypass).
+ * TZA/TZB apply to every A/B channel on this MCPWM instance.
+ */
+static int ti_mcpwm_tz_apply(struct ti_mcpwm_regs *regs, const struct ti_mcpwm_cfg *cfg)
+{
+	uint32_t tzsel;
+	uint32_t tzctl;
+	uint8_t ost = cfg->tz_ost_mask & TI_MCPWM_TZ_INPUT_MASK;
+	uint8_t cbc = cfg->tz_cbc_mask & TI_MCPWM_TZ_INPUT_MASK;
+
+	if (ost == 0U && cbc == 0U) {
+		regs->TZSEL = 0U;
+		return 0;
+	}
+
+	if (cfg->tz_action_a > TI_MCPWM_TZ_ACTION_DISABLE ||
+	    cfg->tz_action_b > TI_MCPWM_TZ_ACTION_DISABLE ||
+	    cfg->tz_cbc_clear > TI_MCPWM_TZ_CBC_CLR_ZERO_PERIOD) {
+		LOG_ERR("invalid trip-zone action/clear encoding");
+		return -EINVAL;
+	}
+
+	tzsel = ((uint32_t)cbc << TI_MCPWM_TZSEL_CBC_SHIFT) |
+		((uint32_t)ost << TI_MCPWM_TZSEL_OST_SHIFT);
+	tzctl = FIELD_PREP(TI_MCPWM_TZCTL_TZA, cfg->tz_action_a) |
+		FIELD_PREP(TI_MCPWM_TZCTL_TZB, cfg->tz_action_b) |
+		FIELD_PREP(TI_MCPWM_TZCTL_CBCPULSE, cfg->tz_cbc_clear);
+
+	regs->TZCTL = tzctl;
+	regs->TZSEL = tzsel;
+
 	return 0;
 }
 
@@ -622,6 +696,11 @@ static int ti_mcpwm_init(const struct device *dev)
 		return ret;
 	}
 
+	ret = ti_mcpwm_tz_apply(regs, cfg);
+	if (ret < 0) {
+		return ret;
+	}
+
 	ret = pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_DEFAULT);
 	if (ret < 0) {
 		LOG_ERR("failed to configure pinctrl: %d", ret);
@@ -636,9 +715,94 @@ static DEVICE_API(pwm, ti_mcpwm_api) = {
 	.get_cycles_per_sec = ti_mcpwm_get_cycles_per_sec,
 };
 
+static bool ti_mcpwm_is_dev(const struct device *dev)
+{
+	return (dev != NULL) && (dev->api == &ti_mcpwm_api);
+}
+
+uint32_t ti_mcpwm_tz_flag_get(const struct device *dev)
+{
+	struct ti_mcpwm_regs *regs;
+
+	if (!ti_mcpwm_is_dev(dev)) {
+		return 0U;
+	}
+
+	regs = DEV_REGS(dev);
+	return regs->TZCBCOSTFLAG & TI_MCPWM_TZ_FLAG_ALL;
+}
+
+int ti_mcpwm_tz_flag_clear(const struct device *dev, uint32_t flags)
+{
+	struct ti_mcpwm_regs *regs;
+
+	if (!ti_mcpwm_is_dev(dev)) {
+		return -EINVAL;
+	}
+
+	regs = DEV_REGS(dev);
+	regs->TZCBCOSTCLR = flags & TI_MCPWM_TZ_FLAG_ALL;
+	return 0;
+}
+
+int ti_mcpwm_tz_ost_clear(const struct device *dev)
+{
+	struct ti_mcpwm_regs *regs;
+
+	if (!ti_mcpwm_is_dev(dev)) {
+		return -EINVAL;
+	}
+
+	regs = DEV_REGS(dev);
+	regs->INTCLR = TI_MCPWM_INTCLR_OST;
+	regs->TZCBCOSTCLR = TI_MCPWM_TZ_FLAG_OST_ALL;
+	return 0;
+}
+
+int ti_mcpwm_tz_cbc_int_clear(const struct device *dev)
+{
+	struct ti_mcpwm_regs *regs;
+
+	if (!ti_mcpwm_is_dev(dev)) {
+		return -EINVAL;
+	}
+
+	regs = DEV_REGS(dev);
+	regs->INTCLR = TI_MCPWM_INTCLR_CBC;
+	return 0;
+}
+
+int ti_mcpwm_tz_sources_set(const struct device *dev, uint8_t ost_mask, uint8_t cbc_mask)
+{
+	struct ti_mcpwm_regs *regs;
+	uint8_t ost = ost_mask & TI_MCPWM_TZ_INPUT_MASK;
+	uint8_t cbc = cbc_mask & TI_MCPWM_TZ_INPUT_MASK;
+
+	if (!ti_mcpwm_is_dev(dev)) {
+		return -EINVAL;
+	}
+
+	regs = DEV_REGS(dev);
+	regs->TZSEL = ((uint32_t)cbc << TI_MCPWM_TZSEL_CBC_SHIFT) |
+		      ((uint32_t)ost << TI_MCPWM_TZSEL_OST_SHIFT);
+	return 0;
+}
+
 #define TI_MCPWM_DB_POLSEL(n)                                                                      \
 	COND_CODE_1(DT_INST_NODE_HAS_PROP(n, ti_deadband_mode),                                    \
 		    (DT_INST_ENUM_IDX(n, ti_deadband_mode)), (0))
+
+#define TI_MCPWM_TZ_ACTION_A(n)                                                                    \
+	COND_CODE_1(DT_INST_NODE_HAS_PROP(n, ti_tz_action_a),                                      \
+		    (DT_INST_ENUM_IDX(n, ti_tz_action_a)), (TI_MCPWM_TZ_ACTION_DISABLE))
+
+#define TI_MCPWM_TZ_ACTION_B(n)                                                                    \
+	COND_CODE_1(DT_INST_NODE_HAS_PROP(n, ti_tz_action_b),                                      \
+		    (DT_INST_ENUM_IDX(n, ti_tz_action_b)), (TI_MCPWM_TZ_ACTION_DISABLE))
+
+#define TI_MCPWM_TZ_CBC_CLEAR(n)                                                                   \
+	COND_CODE_1(DT_INST_NODE_HAS_PROP(n, ti_tz_cbc_clear),                                     \
+		    (DT_INST_ENUM_IDX(n, ti_tz_cbc_clear)), (TI_MCPWM_TZ_CBC_CLR_NONE))
 
 #define TI_MCPWM_INIT(n)                                                                           \
 	PINCTRL_DT_INST_DEFINE(n);                                                                 \
@@ -660,6 +824,11 @@ static DEVICE_API(pwm, ti_mcpwm_api) = {
 		.db_fed = DT_INST_PROP_OR(n, ti_deadband_fed, 0),                                  \
 		.clkdiv_fixed = DT_INST_NODE_HAS_PROP(n, ti_clkdiv),                               \
 		.clkdiv = DT_INST_PROP_OR(n, ti_clkdiv, 0),                                        \
+		.tz_ost_mask = DT_INST_PROP_OR(n, ti_tz_ost_mask, 0),                              \
+		.tz_cbc_mask = DT_INST_PROP_OR(n, ti_tz_cbc_mask, 0),                              \
+		.tz_action_a = TI_MCPWM_TZ_ACTION_A(n),                                            \
+		.tz_action_b = TI_MCPWM_TZ_ACTION_B(n),                                            \
+		.tz_cbc_clear = TI_MCPWM_TZ_CBC_CLEAR(n),                                          \
 	};                                                                                         \
                                                                                                    \
 	static struct ti_mcpwm_data ti_mcpwm_data_##n = {                                          \
